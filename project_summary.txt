@@ -1,0 +1,314 @@
+Project Title: Unicorn Company Valuation and Exploration
+
+1. High-Level Overview
+- This project builds a machine learning pipeline to estimate unicorn company valuations (in billions of USD) using company characteristics and sector-level financial data.
+- It enriches a base unicorn dataset with additional metrics from the Alpha Vantage API, trains an XGBoost regression model, and exposes an interactive Streamlit web app for valuation prediction and simple benchmarking against peers.
+
+Key components:
+- Data discovery and preprocessing
+- Optional data enrichment using Alpha Vantage (sector/company financials)
+- Feature engineering and target cleaning
+- XGBoost model training with iterative evaluation and checkpointing
+- Persisted artifacts: best model, feature names, training history, and category mappings
+- Streamlit app for user-friendly prediction and visualization
+
+Main scripts:
+- train_1.py  → end-to-end training pipeline and artifact generation
+- enrich_data.py → standalone enrichment script to build Enriched_Unicorns.csv
+- main_app_1.py → Streamlit application that loads the trained model and enriched data
+- visualization_notebook.py → notebook-exported script used for exploration and visualization (optional/supporting)
+
+2. Data Sources and Discovery
+- The training pipeline expects a unicorn/company dataset stored as CSV or Excel.
+- The file is automatically discovered by train_1.py using the function find_dataset():
+  - Search locations: the project root (BASE_DIR) and BASE_DIR/Dataset.
+  - Supported extensions: .csv, .xlsx, .xls.
+  - Priority rules:
+    1) Prefer a file named Unicorn_Companies.(csv/xlsx/xls).
+    2) Otherwise, pick any file whose name contains "unicorn" (case-insensitive).
+    3) If nothing matches those rules, fall back to the first dataset file found (sorted by name).
+
+- The raw dataset is assumed to contain at least:
+  - Company identifiers (e.g., Company, City)
+  - Industry and Country
+  - Valuation ($B) as a string/currency-like field
+  - Total Raised (optionally, also currency-like)
+  - Dates and founding info (e.g., Date Joined, Founded Year)
+  - Investors / Select Inverstors (may be misspelled), listing investors separated by commas.
+
+3. Data Enrichment with Alpha Vantage
+- The project can enrich the unicorn dataset using the free Alpha Vantage FundamentalData API.
+- Key idea: map each unicorn's Industry to a representative public ticker, fetch sector-level financial metrics, and derive a simple market multiple.
+
+3.1 Industry to Ticker Mapping
+- A fixed dictionary INDUSTRY_TICKER_MAP maps text industry labels to representative tickers, e.g.:
+  - Fintech → SQ
+  - Financial Services → PYPL
+  - E-commerce / Retail → AMZN
+  - Artificial Intelligence → GOOGL
+  - Data → SNOW
+  - Logistics → FDX
+  - Transportation → UBER
+  - Health/Healthcare → UNH
+  - Edtech → DUOL
+- If an industry has no mapping, the fallback benchmark is the SPY ETF.
+
+3.2 Alpha Vantage Client
+- Both train_1.py and enrich_data.py use a helper to load an Alpha Vantage FundamentalData client.
+- API key is read from environment:
+  - In enrich_data.py: load_dotenv() and ALPHA_VANTAGE_KEY from .env / environment.
+  - In train_1.py: load_dotenv(BASE_DIR / ".env"), with a default key if environment is missing.
+- Rate limiting:
+  - After each API call, the code sleeps for ALPHA_SLEEP_SECONDS (12 seconds by default) to respect free-tier limits.
+
+3.3 Enrichment Flow in enrich_data.py
+- enrich_unicorns() performs a standalone enrichment pass, producing Enriched_Unicorns.csv.
+- Input CSV discovery:
+  - If input_csv is passed, it is resolved relative to BASE_DIR and validated.
+  - Otherwise, the script scans BASE_DIR for *.csv files whose names contain "unicorn" or "company".
+  - If multiple matches exist, the largest file by size is chosen.
+- For each unicorn row:
+  - Determine its industry.
+  - Map to a proxy ticker using INDUSTRY_TICKER_MAP (fallback: SPY).
+  - Fetch the Alpha Vantage OVERVIEW for that ticker via get_overview_for_ticker().
+  - Extract metrics such as RevenueTTM and EBITDA.
+  - Compute a simple market multiple = MarketCap / RevenueTTM using compute_market_multiple().
+- New columns added to the dataset:
+  - Sector_Proxy_Ticker
+  - Sector_Revenue_TTM
+  - Sector_EBITDA
+  - Sector_Market_Multiple
+- Output:
+  - Save the enriched dataset as Enriched_Unicorns.csv in the project root (or to a custom output path if provided).
+
+3.4 Enrichment Flow in train_1.py (inline)
+- train_1.py includes an inline enrichment function enrich_with_alpha(df).
+- This function is designed to be robust:
+  - If the dataset has no Industry column, it skips API enrichment.
+  - It caches API responses per ticker to avoid repeated calls.
+  - It computes a Sector_Market_Multiple for each row using the mapped ticker or SPY.
+  - After initial computation, it performs sector-average imputation:
+    - Within each Industry, NaN multiples are replaced with the industry mean.
+    - Remaining NaNs are filled with the global mean of Sector_Market_Multiple.
+- This enriched numeric feature is then used as an additional predictor.
+
+4. Feature Engineering and Preprocessing (train_1.py)
+4.1 Target Variable
+- Target column: Valuation ($B).
+- Steps:
+  - Parse string/currency values using _parse_currency_to_float(), which handles:
+    - Optional dollar sign
+    - Commas
+    - Suffixes like B (billions) and M (millions, converted to billions by 1e-3 multiplier)
+  - Convert to float and handle NaNs by filling with the median valuation.
+
+4.2 Input Features
+- Optional currency feature: Total Raised is parsed with the same currency helper.
+- Typo handling:
+  - If the dataset has a column named Select Inverstors and not Investors, it is renamed to Investors.
+
+- Additional engineered features:
+  - Years_to_Unicorn:
+    - If Date Joined and Founded Year exist, compute joined_year - Founded Year.
+  - Investor_Count:
+    - From the Investors column (comma-separated string), compute the count of unique, non-empty investor names.
+
+- Dropping identifiers:
+  - The following identifier-like columns are removed from features but kept in the raw data:
+    - Company
+    - Date Joined
+    - City
+    - Investors
+    - Select Inverstors
+
+4.3 Categorical Encoding
+- One-hot encode key categorical columns if they exist:
+  - Industry
+  - Country
+- Use pandas.get_dummies(..., drop_first=True) to avoid perfect multicollinearity.
+
+4.4 Numeric-Only Feature Matrix
+- After encoding and feature engineering:
+  - Keep only numeric columns using select_dtypes(include=[np.number]).
+  - If any remaining NaNs, fill them with the median value (column-wise) to stabilize training.
+- The function prepare_data(df) outputs:
+  - X: final numeric feature matrix
+  - y: cleaned target series (valuation in billions)
+
+5. Model Training and Tuning (train_1.py)
+5.1 Base Model
+- Regressor: XGBRegressor (from XGBoost).
+- Base hyperparameters (fixed in code):
+  - objective="reg:squarederror"
+  - learning_rate=0.05
+  - max_depth=5
+  - subsample=0.8
+  - colsample_bytree=0.8
+  - n_estimators=200
+  - n_jobs=-1
+
+5.2 Train/Test Split
+- The feature matrix X and target y are split as:
+  - test_size=0.2
+  - random_state=42
+
+5.3 Epoch-like Training Loop
+- Instead of a single fit, the script runs multiple training rounds (epochs):
+  - num_epochs = 25
+  - summary_interval = 2
+- For each epoch e from 1 to 25:
+  - Instantiate XGBRegressor with the base params and random_state = 42 + e.
+  - Fit on the training split.
+  - Predict on the test split.
+  - Compute metrics:
+    - Mean Squared Error (MSE)
+    - R^2 score
+  - Store metrics per epoch in epoch_history[e] = {"MSE": ..., "R2": ...}.
+
+5.4 Progress Summaries and Improvement
+- Every summary_interval epochs (every 2 epochs):
+  - Print a short summary of current and previous summary epoch metrics.
+  - Compute and print percentage improvement in R^2 relative to the last summarized epoch.
+
+5.5 Model Selection and Checkpointing
+- Keep track of the best model across epochs by R^2 on the test set.
+- When a new best R^2 is found:
+  - Save the current model as best_valuation_model.json in the project root.
+  - Log which epoch produced the best checkpoint and its R^2.
+
+5.6 Metadata Persistence
+- After training:
+  - feature_names: list of all feature column names used by the model.
+  - epoch_history: full dictionary of MSE/R^2 by epoch.
+  - best_r2: best R^2 across all epochs.
+  - best_model_name: name string ("XGBRegressor").
+- These are saved to model_metadata.json alongside the model JSON.
+
+5.7 Category Mappings for UI
+- While loading the dataset, train_1.py also captures the unique categories:
+  - industries: sorted unique Industry values.
+  - countries: sorted unique Country values.
+- These are saved to category_mappings.json to drive dropdowns in the Streamlit app.
+
+6. Streamlit Application (main_app_1.py)
+6.1 Purpose
+- Provide an interactive web UI where users can:
+  - Input basic company information and funding details.
+  - Obtain a predicted valuation in billions.
+  - (Optionally) compare the prediction to historical valuations in the same industry.
+
+6.2 Artifacts Loaded
+- BEST_MODEL_JSON (best_valuation_model.json): XGBoost booster stored as JSON.
+- METADATA_PATH (model_metadata.json): contains feature_names, epoch_history, and best_r2.
+- CATEGORY_MAPPING_PATH (category_mappings.json): used for pre-populated dropdowns.
+- ENRICHED_PATH (Enriched_Unicorns.csv): optional enriched dataset used for:
+  - Industry-level numeric medians to pre-fill missing features.
+  - Distribution plots of valuations per industry.
+
+6.3 Loading and Caching
+- load_artifact() (cached by st.cache_resource):
+  - If model or metadata are missing, returns an empty dict.
+  - Otherwise, loads the XGBoost Booster from JSON and parses metadata.
+- load_enriched_data() (cached by st.cache_data):
+  - Attempts to read Enriched_Unicorns.csv.
+  - Returns None if missing or unreadable.
+
+6.4 User Inputs (Sidebar)
+- Company name (text)
+- Industry:
+  - If category_mappings.json is available, uses a dropdown list.
+  - Otherwise, free-text with a default like "Fintech".
+- Country:
+  - Similar behavior: dropdown if mappings exist, else free-text.
+- Total Raised ($B): numeric input (float, default 0.3, min 0.0).
+- Years to Unicorn: numeric input (int, default 5).
+- Debug mode: checkbox to show raw feature vector used for prediction.
+- "Predict Valuation" button to trigger the prediction flow.
+
+6.5 Feature Construction for Prediction
+- A single-record dict is built from the sidebar inputs.
+- build_feature_frame() constructs a DataFrame aligned with the training feature space:
+  - Parses currency fields (Valuation ($B), Total Raised) if present.
+  - Computes Years_to_Unicorn and Investor_Count where applicable.
+  - Uses enriched_df (if provided) to pre-fill additional numeric features expected by the model:
+    - For the selected Industry, compute median values of numeric columns from Enriched_Unicorns.
+    - If an industry-specific median is unavailable, fall back to global medians.
+    - Fill any expected feature_names columns that are missing from the user record with these medians.
+  - Drops identifier columns (Company, Date Joined, City, Investors, Select Inverstors).
+  - One-hot encodes Industry and Country similarly to training.
+  - Ensures:
+    - Only numeric columns remain.
+    - Missing values filled with column medians.
+    - All training feature_names exist as columns; missing ones are added as 0.0.
+  - Finally reorders columns to match feature_names exactly.
+
+6.6 Prediction and Output
+- The final numeric DataFrame is converted to a NumPy array of dtype float64.
+- A DMatrix is created with feature_names, and booster.predict() is called.
+- The first prediction is treated as the estimated valuation in billions.
+- UI feedback:
+  - Balloons on successful prediction.
+  - A metric card showing "Estimated Valuation: $X.XX Billion".
+
+6.7 Industry Comparison Plot (if data available)
+- If Enriched_Unicorns.csv is present and has Industry and Valuation ($B):
+  - Convert Valuation ($B) to a numeric ValuationFloat.
+  - Filter to rows in the same industry as the user input.
+  - Plot a histogram of historical valuations for that industry using plotly.express.histogram().
+  - Add a vertical line at the predicted valuation (in red) to show where the prediction lies among peers.
+- If insufficient data is available, the app displays informative messages instead of a plot.
+
+7. Visualization Script (visualization_notebook.py)
+- This file is an exported version of a Jupyter notebook.
+- It is used for exploratory analysis, visualizations, and ad-hoc checks.
+- Typical uses:
+  - Inspect the raw unicorn dataset.
+  - Try out feature engineering ideas.
+  - Visualize distributions and relationships (e.g., valuation vs. funding, industry-wise aggregation).
+- It is not required for the production pipeline but serves as project documentation and experimentation space.
+
+8. How to Run the Project
+8.1 Prerequisites
+- Python 3.x
+- Installed dependencies (typical stack):
+  - pandas, numpy
+  - scikit-learn
+  - xgboost
+  - streamlit
+  - plotly
+  - python-dotenv
+  - alpha_vantage
+
+8.2 Training the Model
+- Place your unicorn dataset (e.g., Unicorn_Companies.csv) in the project root or Dataset/.
+- Ensure ALPHA_VANTAGE_KEY is set in a .env file or environment (optional but recommended for enrichment).
+- From the project directory, run:
+  - python train_1.py
+- This will:
+  - Discover and load the dataset.
+  - Optionally enrich with Alpha Vantage data (if Industry present and API available).
+  - Prepare features and target.
+  - Train XGBoost with 25 epochs and log metrics.
+  - Save best_valuation_model.json, model_metadata.json, and category_mappings.json.
+
+8.3 Enriching the Dataset as a Separate Step (Optional)
+- To generate a reusable enriched CSV:
+  - python enrich_data.py
+- This creates Enriched_Unicorns.csv in the project directory using the Alpha Vantage API.
+
+8.4 Running the Streamlit App
+- After training (and optionally enrichment), start the app from the project directory:
+  - streamlit run main_app_1.py
+- Then open the URL Streamlit prints (usually http://localhost:8501) in your browser.
+- Use the sidebar to enter company details and get predictions.
+
+9. Notes and Possible Extensions
+- You can refine INDUSTRY_TICKER_MAP with more accurate sector representatives for your dataset.
+- Hyperparameters for XGBRegressor (learning rate, depth, estimators) can be tuned via grid search or libraries like Optuna.
+- Additional features could be engineered from the base dataset or other APIs (e.g., macroeconomic indicators by country).
+- The UI can be extended to:
+  - Upload custom datasets.
+  - Show model training history (R^2 by epoch).
+  - Provide partial dependence plots or feature importance visualizations.
+
+This text file summarizes the intent, structure, and usage of the project so new contributors or reviewers can quickly understand how data flows from raw files through enrichment and modeling into an interactive application.
